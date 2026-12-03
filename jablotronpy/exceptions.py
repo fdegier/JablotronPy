@@ -24,6 +24,14 @@ class BadGatewayException(JablotronApiException):
     """
 
 
+class ControlResultUnknownException(BadGatewayException):
+    """Exception raised when a control command was sent but Jablotron Cloud did not confirm its result.
+
+    Raised by the control methods on a 502/504 response or a read timeout. The command may still have been
+    applied, so callers should refresh the state instead of reporting a failure.
+    """
+
+
 class TooManyRequestsException(JablotronApiException):
     """Exception raised when request fails with 429 status code."""
 

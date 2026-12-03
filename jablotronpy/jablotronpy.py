@@ -1,10 +1,11 @@
 """Client for Jablotron API integration."""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
 import time
-from typing import Literal
+from typing import Literal, TypeVar
 
 from requests import Response, post
 from requests.exceptions import ReadTimeout
@@ -14,6 +15,7 @@ from jablotronpy.exceptions import (
     BadGatewayException,
     BadRequestException,
     ControlActionException,
+    ControlResultUnknownException,
     IncorrectPinCodeException,
     InvalidSessionIdException,
     JablotronApiException,
@@ -62,6 +64,8 @@ def _parse_retry_after(value: str | None) -> int | None:
 
     return max(0, int((retry_date - datetime.now(timezone.utc)).total_seconds()))
 
+
+_T = TypeVar("_T")
 
 # Renew the GraphQL access token this long before it expires.
 ACCESS_TOKEN_EXPIRY_MARGIN = timedelta(seconds=60)
@@ -229,6 +233,50 @@ class Jablotron:
         )
 
         return self._check_response(response)
+
+    def _send_control_request(self, endpoint: str, payload: dict) -> Response:
+        """Send control command and raise ControlResultUnknownException if its result is not confirmed.
+
+        Jablotron Cloud regularly answers control commands with 502 Bad Gateway (or not at all) while the
+        command is still applied, so these cases are reported separately from real failures.
+
+        :param endpoint: jablotron Cloud API endpoint
+        :param payload: request payload
+        """
+
+        try:
+            return self._send_request(endpoint, payload)
+        except (BadGatewayException, ReadTimeout) as error:
+            raise ControlResultUnknownException(
+                "Control command was sent, but Jablotron Cloud did not confirm the result. "
+                "It may still have been applied; refresh the state to find out."
+            ) from error
+
+    @staticmethod
+    def _poll_until(check: Callable[[], _T | None], timeout: float, interval: float) -> _T | None:
+        """Call check every interval seconds until it returns a value or timeout seconds have passed.
+
+        Polls that fail with a 502/504 or read timeout are skipped.
+
+        :param check: function returning a value once the expected state is reached, otherwise None
+        :param timeout: maximum number of seconds to wait
+        :param interval: number of seconds between polls
+        """
+
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(interval, remaining))
+
+            try:
+                result = check()
+            except (BadGatewayException, ReadTimeout):
+                continue
+
+            if result is not None:
+                return result
 
     @staticmethod
     def _was_control_action_successful(
@@ -622,8 +670,16 @@ class Jablotron:
         pin_code: str | None = None,
         service_type: str = "JA100",
         force: bool = False,
+        confirm_timeout: float = 0,
+        confirm_interval: float = 3,
     ) -> bool:
         """Set section of specified service to desired state.
+
+        Jablotron Cloud sometimes answers with 502 Bad Gateway (or not at all) although the section
+        is armed/disarmed. This raises :class:`ControlResultUnknownException`. To confirm the result
+        instead, set ``confirm_timeout``: the sections are then polled every ``confirm_interval``
+        seconds until the section reports the desired state. Each poll is an extra API request, so
+        this is off by default. ``confirm_timeout=10, confirm_interval=10`` checks exactly once.
 
         :param service_id: id of service to control section for
         :param component_id: if of component to control
@@ -631,23 +687,41 @@ class Jablotron:
         :param pin_code: pin code used to authorize action
         :param service_type: type of service to control section for
         :param force: override blockage of section
+        :param confirm_timeout: seconds to wait for the section state after an unconfirmed result, 0 to raise immediately
+        :param confirm_interval: seconds between polls while waiting for the section state
         """
 
         pin_code = self._get_provided_pin_or_default_pin(pin_code)
-        response = self._send_request(
-            endpoint=f"{service_type}/controlComponent.json",
-            payload={
-                "service-id": service_id,
-                "authorization": {"authorization-code": pin_code},
-                "control-components": [
-                    {
-                        "actions": {"action": "CONTROL-SECTION", "value": state.upper()},
-                        "component-id": component_id,
-                        "force": force,
-                    }
-                ],
-            },
-        )
+        try:
+            response = self._send_control_request(
+                endpoint=f"{service_type}/controlComponent.json",
+                payload={
+                    "service-id": service_id,
+                    "authorization": {"authorization-code": pin_code},
+                    "control-components": [
+                        {
+                            "actions": {"action": "CONTROL-SECTION", "value": state.upper()},
+                            "component-id": component_id,
+                            "force": force,
+                        }
+                    ],
+                },
+            )
+        except ControlResultUnknownException:
+            if confirm_timeout <= 0:
+                raise
+
+            def check() -> bool | None:
+                sections = self.get_sections(service_id, service_type)
+                states = sections.get("states", [])
+                if any(s["cloud-component-id"] == component_id and s["state"] == state.upper() for s in states):
+                    return True
+                return None
+
+            if self._poll_until(check, confirm_timeout, confirm_interval) is None:
+                raise
+
+            return True
 
         # Validate that control action was successful
         response_data: JablotronSectionControlResponse = response.json().get("data", {})
@@ -664,6 +738,10 @@ class Jablotron:
     ) -> bool:
         """Set programmable gate of specified service to desired state.
 
+        Jablotron Cloud sometimes answers with 502 Bad Gateway (or not at all) although the gate is
+        switched. This raises :class:`ControlResultUnknownException`. The result cannot be confirmed
+        through the gate state, because pulse outputs switch back on their own.
+
         :param service_id: id of service to control programmable gate for
         :param component_id: if of component to control
         :param state: desired state to set programmable gate to
@@ -673,7 +751,7 @@ class Jablotron:
         """
 
         pin_code = self._get_provided_pin_or_default_pin(pin_code)
-        response = self._send_request(
+        response = self._send_control_request(
             endpoint=f"{service_type}/controlComponent.json",
             payload={
                 "service-id": service_id,
@@ -792,21 +870,14 @@ class Jablotron:
         :param interval: number of seconds between polls
         """
 
-        deadline = time.monotonic() + timeout
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            time.sleep(min(interval, remaining))
-
-            try:
-                devices = self.get_thermo_devices(service_id, service_type)
-            except (BadGatewayException, ReadTimeout):
-                continue
-
+        def check() -> JablotronThermoDeviceState | None:
+            devices = self.get_thermo_devices(service_id, service_type)
             device = next((d for d in devices if d["object-device-id"] == object_device_id), None)
             if device is not None and self._thermo_device_state_matches(device["state"], heating_mode, temperature):
                 return device["state"]
+            return None
+
+        return self._poll_until(check, timeout, interval)
 
     def control_thermo_device_with_response(
         self,
@@ -824,7 +895,7 @@ class Jablotron:
         the change is still applied 20-50 seconds later. In that case, or when no answer arrives
         within the request timeout, the thermo device is polled for up to ``confirm_timeout``
         seconds and its state is returned once it reflects the requested change. If it does not,
-        the original :class:`BadGatewayException` or ``requests.ReadTimeout`` is raised.
+        :class:`ControlResultUnknownException` (a subclass of :class:`BadGatewayException`) is raised.
 
         :param service_id: id of service to control thermo device for
         :param object_device_id: id of thermo device to control
@@ -848,7 +919,7 @@ class Jablotron:
             actions["set-temperature"] = temperature
 
         try:
-            response = self._send_request(
+            response = self._send_control_request(
                 endpoint=f"{service_type}/controlThermoDevice.json",
                 payload={
                     "service-id": service_id,
@@ -860,8 +931,7 @@ class Jablotron:
                     ],
                 },
             )
-        except (BadGatewayException, ReadTimeout):
-            # The request reached Jablotron Cloud but no answer came back in time, so the change may still be applied
+        except ControlResultUnknownException:
             if confirm_timeout <= 0:
                 raise
 
