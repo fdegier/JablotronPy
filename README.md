@@ -61,17 +61,36 @@ The client offers a variation of data, here is a table of the methods and data i
 | control_programmable_gate | Sets specified programmable gate of specified service to desired state       |
 | control_thermo_device     | Sets heating mode and/or temperature of specified thermo device              |
 
-## Thermostat control and 502 Bad Gateway
+## Control commands and 502 Bad Gateway
 
-Jablotron Cloud often answers `controlThermoDevice.json` with `502 Bad Gateway` after a few
-seconds, while the thermostat still applies the change 20-50 seconds later.
-`control_thermo_device` and `control_thermo_device_with_response` therefore treat a 502/504
-(or a read timeout) as "not confirmed yet": they poll `get_thermo_devices` every `confirm_interval` seconds
-(default `3`) for up to `confirm_timeout` seconds (default `60`) and return as soon as the
-thermostat reflects the requested mode/temperature. If it does not, the original
-`BadGatewayException` (a subclass of `JablotronApiException`) is raised. Pass
-`confirm_timeout=0` to raise immediately instead. Note that the call can block for up to
-`confirm_timeout` seconds.
+Jablotron Cloud regularly answers control commands with `502 Bad Gateway` after a few seconds,
+or not at all, while the panel still executes the command. All control methods report this
+as `ControlResultUnknownException`: the command was sent, but its result is unknown. It is a
+subclass of `BadGatewayException` and `JablotronApiException`, and it is separate from real
+failures such as `IncorrectPinCodeException` or `ControlActionException`. Callers should
+refresh the state instead of reporting an error:
+
+```python
+from jablotronpy import ControlResultUnknownException
+
+try:
+    client.control_section(service_id, component_id, "ARM")
+except ControlResultUnknownException:
+    ...  # command sent, result unknown: refresh the section state later
+```
+
+How each method deals with it:
+
+| Method                    | Confirmation after an unknown result                                            |
+|---------------------------|---------------------------------------------------------------------------------|
+| control_thermo_device     | On by default: polls for up to `confirm_timeout` seconds (default `60`)         |
+| control_section           | Off by default (`confirm_timeout=0`), because every poll is an extra request    |
+| control_programmable_gate | Not possible: pulse outputs switch back on their own, so only the exception     |
+
+With confirmation on, the state is polled every `confirm_interval` seconds (default `3`) until
+it matches, and the method returns as if the command had succeeded. If it never matches, the
+`ControlResultUnknownException` is raised after all. `confirm_timeout=10, confirm_interval=10`
+checks exactly once after 10 seconds. Note that the call blocks while it waits.
 
 ## Detecting active alarms
 
