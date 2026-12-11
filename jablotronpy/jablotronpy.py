@@ -10,7 +10,15 @@ from typing import Literal, TypeVar
 from requests import Response, post
 from requests.exceptions import ReadTimeout
 
-from jablotronpy.const import API_URL, DEFAULT_REQUEST_TIMEOUT, GRAPHQL_MAX_PAGE_SIZE, GRAPHQL_URL, HEADERS
+from jablotronpy.const import (
+    API_URL,
+    DEFAULT_CLIENT_VERSION,
+    DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_VENDOR_ID,
+    GRAPHQL_MAX_PAGE_SIZE,
+    GRAPHQL_URL,
+    HEADERS,
+)
 from jablotronpy.exceptions import (
     BadGatewayException,
     BadRequestException,
@@ -150,6 +158,8 @@ class Jablotron:
         password: str,
         pin_code: str | None = None,
         request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+        vendor_id: str = DEFAULT_VENDOR_ID,
+        client_version: str = DEFAULT_CLIENT_VERSION,
     ) -> None:
         """Initialize Jablotron Cloud API client.
 
@@ -157,13 +167,17 @@ class Jablotron:
         :param password: password for Jablotron Cloud account
         :param pin_code: pin code to control alarm entities
         :param request_timeout: seconds to wait for the Jablotron Cloud API before raising ``requests.Timeout``
+        :param vendor_id: value of the ``x-vendor-id`` header, defaults to the MyJABLOTRON app; accounts of
+            white-label apps need the vendor id of their app, e.g. ``INDEXA:System9000`` for MeinAlarmSystem
+        :param client_version: value of the ``x-client-version`` header, defaults to the MyJABLOTRON app; the
+            API only accepts client versions that belong to the given vendor id
         """
 
         self._username = username
         self._password = password
         self._pin_code = pin_code
         self._request_timeout = request_timeout
-        self._headers = HEADERS.copy()
+        self._headers = {**HEADERS, "x-vendor-id": vendor_id, "x-client-version": client_version}
         self._access_token: str | None = None
         self._access_token_expires_at: datetime | None = None
 

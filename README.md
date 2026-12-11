@@ -40,6 +40,27 @@ Every request to the Jablotron Cloud API gives up after 30 seconds and raises `r
 hanging connection cannot block your application forever. Pass `request_timeout` to `Jablotron(...)` to
 change this.
 
+### White-label apps
+
+Jablotron partners sell the same alarm systems under their own brand with their own app, for example
+MeinAlarmSystem by Indexa (System 9000). These accounts live on the same API, but they can only log in with
+the vendor id and client version of their app; with the defaults (MyJABLOTRON) the login fails with
+`UnauthorizedException`. Pass both values to the client:
+
+```python
+client = Jablotron(
+  username=os.environ["JABLOTRON_USER"],
+  password=os.environ["JABLOTRON_PASS"],
+  vendor_id="INDEXA:System9000",
+  client_version="OEMJ-PUB-IOS-8.9.0.4444",
+)
+```
+
+| App                                 | `vendor_id`           | `client_version`          |
+|-------------------------------------|-----------------------|---------------------------|
+| MyJABLOTRON (default)               | `JABLOTRON:Jablotron` | `MYJ-PUB-ANDROID-15`      |
+| MeinAlarmSystem (Indexa System 9000) | `INDEXA:System9000`   | `OEMJ-PUB-IOS-8.9.0.4444` |
+
 ## Methods
 
 The client offers a variation of data, here is a table of the methods and data it returns:
